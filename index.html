@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Monitor de Estoque — Inteligência Comercial</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+:root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --green: #22c55e; --red: #ef4444; --border: #334155; }
+* { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+.container { max-width: 1100px; margin: 0 auto; }
+header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+h1 { margin: 0; font-size: 1.5rem; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+input, select, button { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 0.95rem; }
+button { background: var(--accent); color: #0f172a; font-weight: 600; cursor: pointer; border: none; }
+button:hover { opacity: 0.9; }
+.loja-item { display: flex; justify-content: space-between; align-items: center; padding: 12px; border-bottom: 1px solid var(--border); gap: 10px; flex-wrap: wrap; }
+.loja-item:last-child { border-bottom: none; }
+.badge { font-size: 0.75rem; padding: 3px 8px; border-radius: 999px; background: #334155; color: var(--text); }
+.badge.cliente { background: rgba(34,197,94,0.2); color: var(--green); }
+.badge.prospect { background: rgba(56,189,248,0.2); color: var(--accent); }
+.muted { color: var(--muted); font-size: 0.85rem; }
+table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.9rem; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+.msg { margin-top: 10px; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<div class="container">
+<header>
+<div>
+<h1>Monitor de Estoque</h1>
+<div class="muted">CRM + Inteligência de Giro & Reposição</div>
+</div>
+</header>
+
+<!-- Cadastro de Novo Cliente / Loja -->
+<div class="card">
+<h3 style="margin-top:0">Cadastrar Nova Loja</h3>
+<form id="form-loja" class="grid">
+<input id="nome" placeholder="Nome da loja (ex: Rispoll)" required />
+<input id="url_site" type="url" placeholder="Link do estoque (https://...)" required />
+<input id="whatsapp" placeholder="WhatsApp (opcional)" />
+<select id="status">
+<option value="cliente">Cliente Ativo</option>
+<option value="prospect">Prospect / Concorrente</option>
+</select>
+<button type="submit">Salvar Loja</button>
+</form>
+<div id="status-msg" class="msg"></div>
+</div>
+
+<!-- Buscador -->
+<div class="card">
+<h3 style="margin-top:0">Minhas Lojas Monitoradas</h3>
+<input id="busca" placeholder="Buscar loja por nome ou site..." style="width:100%; margin-bottom:12px;" />
+<div id="lista-lojas" class="muted">Carregando lojas...</div>
+</div>
+
+<!-- Relatório da Loja Selecionada -->
+<div class="card" id="painel-detalhe" style="display:none;">
+<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+<h3 id="detalhe-titulo" style="margin:0;"></h3>
+<button onclick="document.getElementById('painel-detalhe').style.display='none'" style="background:#334155;color:#fff;">Fechar</button>
+</div>
+<div class="muted" id="detalhe-sub"></div>
+<div class="grid" style="margin-top:14px;">
+<div class="card" style="margin:0"><div class="muted">Estoque Hoje</div><div id="kpi-total" style="font-size:1.6rem;font-weight:700;">0</div></div>
+<div class="card" style="margin:0"><div class="muted">Entradas (30d)</div><div id="kpi-entrou" style="font-size:1.6rem;font-weight:700;color:var(--accent);">0</div></div>
+<div class="card" style="margin:0"><div class="muted">Saídas / Vendas (30d)</div><div id="kpi-saiu" style="font-size:1.6rem;font-weight:700;color:var(--green);">0</div></div>
+</div>
+<h4 style="margin-bottom:4px;">Últimas Movimentações</h4>
+<table>
+<thead><tr><th>Data</th><th>Evento</th><th>Veículo</th><th>Ano</th><th>Preço</th></tr></thead>
+<tbody id="tabela-mov"></tbody>
+</table>
+</div>
+</div>
+
+<script>
+// COLE SUAS CHAVES AQUI (NUNCA USE A service_role NO HTML, USE A anon public)
+const SUPABASE_URL = https://ykmqphscjozfsdfrwveq.supabase.co/rest/v1/;
+const SUPABASE_ANON_KEY = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlrbXFwaHNjam96ZnNkZnJ3dmVxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg0NjcwMTksImV4cCI6MjExNDA0MzAxOX0.Rl2Jr_-CZC55bLL7QdBKczWhKzpnkAn-CFNXVoLVClI;
+
+const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+let lojasCache = [];
+
+async function carregarLojas() {
+const { data, error } = await db.from('lojas').select('*').order('nome');
+if (error) {
+document.getElementById('lista-lojas').innerText = 'Erro ao carregar: ' + error.message;
+return;
+}
+lojasCache = data || [];
+renderLojas(lojasCache);
+}
+
+function renderLojas(lista) {
+const el = document.getElementById('lista-lojas');
+if (!lista.length) {
+el.innerHTML = '<div class="muted">Nenhuma loja cadastrada ainda.</div>';
+return;
+}
+el.innerHTML = lista.map(l => `
+<div class="loja-item">
+<div>
+<strong>${l.nome}</strong> <span class="badge ${l.status}">${l.status}</span><br/>
+<span class="muted">${l.url_site}${l.whatsapp ? ' • Whats: ' + l.whatsapp : ''}</span>
+</div>
+<button onclick="verLoja(${l.id}, '${l.nome.replace(/'/g, "\\'")}', '${l.url_site}')">Ver Relatório</button>
+</div>
+`).join('');
+}
+
+document.getElementById('busca').addEventListener('input', (e) => {
+const q = e.target.value.toLowerCase();
+renderLojas(lojasCache.filter(l => l.nome.toLowerCase().includes(q) || l.url_site.toLowerCase().includes(q)));
+});
+
+document.getElementById('form-loja').addEventListener('submit', async (e) => {
+e.preventDefault();
+const msg = document.getElementById('status-msg');
+msg.innerText = 'Salvando...';
+const payload = {
+nome: document.getElementById('nome').value.trim(),
+url_site: document.getElementById('url_site').value.trim(),
+whatsapp: document.getElementById('whatsapp').value.trim() || null,
+status: document.getElementById('status').value
+};
+const { error } = await db.from('lojas').insert([payload]);
+if (error) {
+msg.style.color = '#ef4444';
+msg.innerText = 'Erro: ' + error.message;
+} else {
+msg.style.color = '#22c55e';
+msg.innerText = 'Loja salva com sucesso! Ela entrará na próxima coleta.';
+e.target.reset();
+carregarLojas();
+}
+});
+
+async function verLoja(id, nome, url) {
+document.getElementById('painel-detalhe').style.display = 'block';
+document.getElementById('detalhe-titulo').innerText = nome;
+document.getElementById('detalhe-sub').innerText = url;
+
+const { data: movs } = await db
+.from('movimentacoes')
+.select('*')
+.eq('loja_id', id)
+.order('data_evento', { ascending: false })
+.limit(50);
+
+const lista = movs || [];
+document.getElementById('kpi-entrou').innerText = lista.filter(m => m.tipo === 'ENTROU').length;
+document.getElementById('kpi-saiu').innerText = lista.filter(m => m.tipo === 'SAIU').length;
+
+const { count } = await db.from('estoque_diario').select('*', { count: 'exact', head: true }).eq('loja_id', id);
+document.getElementById('kpi-total').innerText = count || 0;
+
+document.getElementById('tabela-mov').innerHTML = lista.length
+? lista.map(m => `<tr><td>${m.data_evento}</td><td>${m.tipo}</td><td>${m.marca || ''} ${m.modelo || ''}</td><td>${m.ano || '-'}</td><td>${m.preco_novo ? 'R$ ' + Number(m.preco_novo).toLocaleString('pt-BR') : '-'}</td></tr>`).join('')
+: '<tr><td colspan="5" class="muted">Aguardando primeira coleta do robô.</td></tr>';
+}
+
+carregarLojas();
+</script>
+</body>
+</html>
