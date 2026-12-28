@@ -1,0 +1,29 @@
+name: Coleta Diária de Estoque
+
+on:
+schedule:
+- cron: '0 9 * * *' # Todo dia às 09:00 UTC (06:00 horário de Brasília)
+workflow_dispatch: # Permite rodar manualmente clicando em um botão
+
+jobs:
+coletar:
+runs-on: ubuntu-latest
+steps:
+- name: Baixar código
+uses: actions/checkout@v4
+
+- name: Configurar Node.js
+uses: actions/setup-node@v4
+with:
+node-version: '20'
+
+- name: Instalar dependências e Playwright
+run: |
+npm install
+npx playwright install chromium
+
+- name: Executar coleta
+env:
+SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+run: node scraper.js
