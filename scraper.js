@@ -216,4 +216,8 @@ await page.close();
 await browser.close();
 }
 
-rodar();
+rodar().catch(err => {
+  console.error('ERRO DETALHADO:', JSON.stringify(err, null, 2));
+  console.error(err);
+  process.exit(1);
+});
