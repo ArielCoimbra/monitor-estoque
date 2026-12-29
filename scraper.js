@@ -20,7 +20,7 @@ async function autoScroll(page) {
     await new Promise((resolve) => {
       let totalHeight = 0;
       const distance = 600;
-      const maxScrolls = 25;
+      const maxScrolls = 30;
       let scrolls = 0;
 
       const timer = setInterval(() => {
@@ -40,48 +40,82 @@ async function autoScroll(page) {
 }
 
 async function extrairVeiculosDaPagina(page, urlBase) {
-  // Espera o carregamento inicial e rola a página para carregar lazy-load
+  // Espera a rede acalmar (bom para sites que carregam via API/Google Sheets)
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 10000 });
+  } catch {}
   await page.waitForTimeout(3500);
   await autoScroll(page);
   await page.waitForTimeout(1500);
 
-  // Extração em 2 camadas: seletores comuns + varredura universal por preço + foto
   const veiculos = await page.evaluate((base) => {
     const vistos = new Set();
     const encontrados = [];
 
-    function extrairDoElemento(el, urlForcada = null) {
+    function criarSlug(texto) {
+      return (texto || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 80);
+    }
+
+    function extrairDoElemento(el, urlForcada = null, permitirSemLink = false) {
       const linkEl = el.tagName === 'A' ? el : el.querySelector('a[href]');
-      const href = urlForcada || (linkEl ? linkEl.getAttribute('href') : null);
-      if (!href || href.startsWith('javascript') || href.startsWith('#') || href.startsWith('tel:') || href.startsWith('mailto:') || href.includes('wa.me') || href.includes('whatsapp')) {
-        return;
-      }
+      const hrefRaw = urlForcada || (linkEl ? linkEl.getAttribute('href') : null);
+      const isWhatsappOuInvalido =
+        !hrefRaw ||
+        hrefRaw.startsWith('javascript') ||
+        hrefRaw.startsWith('#') ||
+        hrefRaw.startsWith('tel:') ||
+        hrefRaw.startsWith('mailto:') ||
+        hrefRaw.includes('wa.me') ||
+        hrefRaw.includes('whatsapp');
 
-      let urlAnuncio;
-      try {
-        urlAnuncio = href.startsWith('http') ? href : new URL(href, base).href;
-      } catch {
-        return;
-      }
-
-      const urlLimpa = urlAnuncio.split('?')[0].split('#')[0];
-      // Evita pegar a própria página inicial ou links genéricos de menu
-      if (urlLimpa === base.split('?')[0].split('#')[0] || vistos.has(urlLimpa)) return;
+      if (isWhatsappOuInvalido && !permitirSemLink) return;
 
       const texto = (el.innerText || '').replace(/\s+/g, ' ').trim();
-      if (texto.length < 15) return;
+      if (texto.length < 15 || texto.length > 600) return;
 
       const precoMatch = texto.match(/R\$\s*[\d\.]+(?:,\d{2})?/);
-      if (!precoMatch) return; // garante que é um anúncio real com preço
+      if (!precoMatch) return;
 
       const anoMatch = texto.match(/\b(19\d{2}|20\d{2})\b/);
-      const img = el.querySelector('img');
-      const urlFoto = img ? (img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src')) : null;
+      const tituloLimpo = texto.split('R$')[0].trim().slice(0, 120);
+      if (tituloLimpo.length < 4) return;
 
-      vistos.add(urlLimpa);
+      let urlAnuncio = base;
+      let veiculoKey = '';
+
+      if (!isWhatsappOuInvalido) {
+        try {
+          urlAnuncio = hrefRaw.startsWith('http') ? hrefRaw : new URL(hrefRaw, base).href;
+        } catch {
+          urlAnuncio = base;
+        }
+        const urlSemQuery = urlAnuncio.split('?')[0].split('#')[0];
+        if (urlSemQuery === base.split('?')[0].split('#')[0] && !permitirSemLink) return;
+        veiculoKey = urlSemQuery;
+      } else {
+        // Gera chave única para sites sem link individual por carro (ex: arielunidas.com.br)
+        const baseClean = base.split('?')[0].split('#')[0].replace(/\/$/, '');
+        veiculoKey = `${baseClean}#${criarSlug(tituloLimpo)}-${anoMatch ? anoMatch[0] : 'sa'}`;
+        urlAnuncio = base;
+      }
+
+      if (vistos.has(veiculoKey)) return;
+
+      const img = el.querySelector('img');
+      const urlFoto = img
+        ? (img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src'))
+        : null;
+
+      vistos.add(veiculoKey);
       encontrados.push({
-        veiculo_key: urlLimpa,
-        titulo: texto.split('R$')[0].trim().slice(0, 120),
+        veiculo_key: veiculoKey,
+        titulo: tituloLimpo,
         ano: anoMatch ? anoMatch[0] : null,
         preco_texto: precoMatch[0],
         url_anuncio: urlAnuncio,
@@ -105,20 +139,35 @@ async function extrairVeiculosDaPagina(page, urlBase) {
 
     document.querySelectorAll(seletoresClassicos).forEach(el => extrairDoElemento(el));
 
-    // Camada 2 (Universal): se achou 3 ou menos, varre TODOS os links <a> da página
-    // que tenham um preço (R$) dentro deles ou no card pai imediato
+    // Camada 2: links <a> com preço (R$) dentro ou no elemento pai
     if (encontrados.length <= 3) {
       document.querySelectorAll('a[href]').forEach(a => {
         const textoLink = (a.innerText || '').trim();
         if (/R\$\s*[\d\.]+/.test(textoLink)) {
           extrairDoElemento(a);
         } else if (a.querySelector('img')) {
-          // Às vezes a foto está no <a> e o preço está no elemento pai (card)
           const pai = a.parentElement;
           if (pai && /R\$\s*[\d\.]+/.test(pai.innerText || '')) {
             extrairDoElemento(pai, a.getAttribute('href'));
           }
         }
+      });
+    }
+
+    // Camada 3 (Universal para sites próprios / JS / Google Sheets / sem link individual)
+    if (encontrados.length <= 3) {
+      const candidatos = document.querySelectorAll('article, .card, [class*="card"], [class*="car"], [class*="veic"], div, li');
+      candidatos.forEach(el => {
+        const texto = (el.innerText || '').trim();
+        if (texto.length < 15 || texto.length > 500) return;
+        if (!/R\$\s*[\d\.]+/.test(texto)) return;
+        if (!el.querySelector('img')) return;
+
+        // Garante que estamos pegando o card mais interno (e não um container com vários cards juntos)
+        const qtdPrecos = (texto.match(/R\$/g) || []).length;
+        if (qtdPrecos > 2) return;
+
+        extrairDoElemento(el, null, true);
       });
     }
 
