@@ -15,39 +15,87 @@ function limparPreco(texto) {
   return isNaN(num) ? null : num;
 }
 
-async function autoScroll(page) {
+// Rola a página até o fim real: só para quando a altura não crescer mais por 3 checagens seguidas
+async function autoScrollProfundo(page) {
   await page.evaluate(async () => {
-    await new Promise((resolve) => {
-      let totalHeight = 0;
-      const distance = 600;
-      const maxScrolls = 30;
-      let scrolls = 0;
+    let alturaAnterior = 0;
+    let tentativasSemCrescer = 0;
+    const maxIteracoes = 100;
 
-      const timer = setInterval(() => {
-        const scrollHeight = document.body.scrollHeight;
-        window.scrollBy(0, distance);
-        totalHeight += distance;
-        scrolls++;
+    for (let i = 0; i < maxIteracoes; i++) {
+      window.scrollTo(0, document.body.scrollHeight);
+      await new Promise(r => setTimeout(r, 800));
 
-        if (totalHeight >= scrollHeight || scrolls >= maxScrolls) {
-          clearInterval(timer);
-          window.scrollTo(0, 0);
-          resolve();
-        }
-      }, 300);
-    });
+      const novaAltura = document.body.scrollHeight;
+      if (novaAltura === alturaAnterior) {
+        tentativasSemCrescer++;
+        if (tentativasSemCrescer >= 3) break;
+      } else {
+        tentativasSemCrescer = 0;
+        alturaAnterior = novaAltura;
+      }
+    }
+    window.scrollTo(0, 0);
   });
 }
 
-async function extrairVeiculosDaPagina(page, urlBase) {
-  // Espera a rede acalmar (bom para sites que carregam via API/Google Sheets)
-  try {
-    await page.waitForLoadState('networkidle', { timeout: 10000 });
-  } catch {}
-  await page.waitForTimeout(3500);
-  await autoScroll(page);
-  await page.waitForTimeout(1500);
+// Clica em botões de "Carregar mais" / "Ver mais veículos" na mesma página
+async function clicarCarregarMais(page) {
+  for (let i = 0; i < 15; i++) {
+    const clicou = await page.evaluate(() => {
+      const regex = /^(carregar mais|ver mais|mostrar mais|mais veículos|mais carros)/i;
+      const botoes = Array.from(document.querySelectorAll('button, a'));
+      const alvo = botoes.find(el => {
+        const txt = (el.innerText || '').trim();
+        const visivel = el.offsetParent !== null;
+        return visivel && regex.test(txt);
+      });
+      if (alvo) {
+        alvo.click();
+        return true;
+      }
+      return false;
+    });
 
+    if (!clicou) break;
+    await page.waitForTimeout(2500);
+    try {
+      await page.waitForLoadState('networkidle', { timeout: 6000 });
+    } catch {}
+    await autoScrollProfundo(page);
+  }
+}
+
+// Se cair numa home institucional com poucos carros, procura e clica em "Ver estoque completo"
+async function tentarIrParaEstoqueCompleto(page) {
+  const clicou = await page.evaluate(() => {
+    const regexEstoque = /(ver estoque completo|estoque completo|ver todo o estoque|todos os veículos|nosso estoque|ver estoque)/i;
+    const candidatos = Array.from(document.querySelectorAll('a[href], button'));
+    const alvo = candidatos.find(el => {
+      const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      const visivel = el.offsetParent !== null;
+      return visivel && txt.length > 0 && txt.length < 40 && regexEstoque.test(txt);
+    });
+    if (alvo) {
+      alvo.click();
+      return alvo.innerText.trim();
+    }
+    return null;
+  });
+
+  if (clicou) {
+    console.log(`Navegando para: "${clicou}"...`);
+    await page.waitForTimeout(3000);
+    try {
+      await page.waitForLoadState('networkidle', { timeout: 10000 });
+    } catch {}
+    return true;
+  }
+  return false;
+}
+
+// Extrai os veículos da tela atual usando as 3 camadas
+async function extrairVeiculosDaTela(page, urlBase) {
   const veiculos = await page.evaluate((base) => {
     const vistos = new Set();
     const encontrados = [];
@@ -99,7 +147,6 @@ async function extrairVeiculosDaPagina(page, urlBase) {
         if (urlSemQuery === base.split('?')[0].split('#')[0] && !permitirSemLink) return;
         veiculoKey = urlSemQuery;
       } else {
-        // Gera chave única para sites sem link individual por carro (ex: arielunidas.com.br)
         const baseClean = base.split('?')[0].split('#')[0].replace(/\/$/, '');
         veiculoKey = `${baseClean}#${criarSlug(tituloLimpo)}-${anoMatch ? anoMatch[0] : 'sa'}`;
         urlAnuncio = base;
@@ -123,7 +170,7 @@ async function extrairVeiculosDaPagina(page, urlBase) {
       });
     }
 
-    // Camada 1: seletores clássicos de plataformas automotivas (Autocarro, Revenda Mais, etc.)
+    // Camada 1: seletores clássicos de plataformas automotivas
     const seletoresClassicos = [
       'a[href*="/veiculo/"]',
       'a[href*="/carro/"]',
@@ -154,7 +201,7 @@ async function extrairVeiculosDaPagina(page, urlBase) {
       });
     }
 
-    // Camada 3 (Universal para sites próprios / JS / Google Sheets / sem link individual)
+    // Camada 3: Universal (sites próprios / JS / Google Sheets / sem link individual)
     if (encontrados.length <= 3) {
       const candidatos = document.querySelectorAll('article, .card, [class*="card"], [class*="car"], [class*="veic"], div, li');
       candidatos.forEach(el => {
@@ -163,7 +210,6 @@ async function extrairVeiculosDaPagina(page, urlBase) {
         if (!/R\$\s*[\d\.]+/.test(texto)) return;
         if (!el.querySelector('img')) return;
 
-        // Garante que estamos pegando o card mais interno (e não um container com vários cards juntos)
         const qtdPrecos = (texto.match(/R\$/g) || []).length;
         if (qtdPrecos > 2) return;
 
@@ -189,6 +235,109 @@ async function extrairVeiculosDaPagina(page, urlBase) {
   });
 }
 
+// Tenta ir para a próxima página (página 2, 3, 4... ou botão "Próxima" / ">")
+async function irParaProximaPagina(page, numeroPaginaAtual) {
+  const proxima = numeroPaginaAtual + 1;
+  const clicou = await page.evaluate((proxNum) => {
+    // 1. Tenta rel="next" ou aria-label de próxima página
+    const seletorDireto = document.querySelector('a[rel="next"], button[rel="next"], a[aria-label*="próxim" i], a[aria-label*="next" i], button[aria-label*="próxim" i]');
+    if (seletorDireto && seletorDireto.offsetParent !== null && !seletorDireto.classList.contains('disabled')) {
+      seletorDireto.click();
+      return 'rel-next';
+    }
+
+    // 2. Tenta texto "Próxima", "Próximo", "Next", ">", "»"
+    const links = Array.from(document.querySelectorAll('a, button'));
+    const regexProx = /^(próxima|proxima|próximo|proximo|next|›|»|>)$/i;
+    const btnProx = links.find(el => {
+      const txt = (el.innerText || '').trim();
+      const desabilitado = el.disabled || el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true';
+      return el.offsetParent !== null && !desabilitado && regexProx.test(txt);
+    });
+    if (btnProx) {
+      btnProx.click();
+      return btnProx.innerText.trim();
+    }
+
+    // 3. Tenta clicar diretamente no número da próxima página (ex: "2", "3", "4")
+    const btnNumero = links.find(el => {
+      const txt = (el.innerText || '').trim();
+      const desabilitado = el.disabled || el.classList.contains('disabled');
+      const dentroDePaginacao = el.closest('nav, [class*="pag"], [id*="pag"], ul');
+      return el.offsetParent !== null && !desabilitado && dentroDePaginacao && txt === String(proxNum);
+    });
+    if (btnNumero) {
+      btnNumero.click();
+      return `página ${proxNum}`;
+    }
+
+    return null;
+  }, proxima);
+
+  if (clicou) {
+    console.log(`Avançando paginação via: "${clicou}"...`);
+    await page.waitForTimeout(3000);
+    try {
+      await page.waitForLoadState('networkidle', { timeout: 10000 });
+    } catch {}
+    return true;
+  }
+  return false;
+}
+
+// Orquestra tudo: espera carregar, tenta abrir estoque completo, rola tudo e percorre paginação
+async function coletarLojaCompleta(page, urlBase) {
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 12000 });
+  } catch {}
+  await page.waitForTimeout(4000);
+
+  await autoScrollProfundo(page);
+  await clicarCarregarMais(page);
+
+  let daTela = await extrairVeiculosDaTela(page, page.url());
+
+  // Se achou poucos carros na home (<= 15), tenta clicar em "Ver estoque completo"
+  if (daTela.length <= 15) {
+    const mudouDePagina = await tentarIrParaEstoqueCompleto(page);
+    if (mudouDePagina) {
+      await autoScrollProfundo(page);
+      await clicarCarregarMais(page);
+      daTela = await extrairVeiculosDaTela(page, page.url());
+    }
+  }
+
+  const todosMap = new Map();
+  daTela.forEach(v => todosMap.set(v.veiculo_key, v));
+  console.log(`Página 1: ${daTela.length} veículos (total acumulado: ${todosMap.size}).`);
+
+  // Loop de paginação (até 25 páginas por loja)
+  const maxPaginas = 25;
+  for (let pag = 1; pag < maxPaginas; pag++) {
+    const avancar = await irParaProximaPagina(page, pag);
+    if (!avancar) break;
+
+    await autoScrollProfundo(page);
+    await clicarCarregarMais(page);
+
+    const novos = await extrairVeiculosDaTela(page, page.url());
+    let adicionadosNestaPagina = 0;
+    for (const v of novos) {
+      if (!todosMap.has(v.veiculo_key)) {
+        todosMap.set(v.veiculo_key, v);
+        adicionadosNestaPagina++;
+      }
+    }
+
+    console.log(`Página ${pag + 1}: ${novos.length} lidos | +${adicionadosNestaPagina} novos (total: ${todosMap.size}).`);
+
+    // Se a página não trouxe nenhum carro novo, evita loop infinito
+    if (adicionadosNestaPagina === 0) break;
+  }
+
+  return Array.from(todosMap.values());
+}
+
 async function rodar() {
   const { data: lojas, error } = await supabase
     .from('lojas')
@@ -211,9 +360,9 @@ async function rodar() {
     });
 
     try {
-      await page.goto(loja.url_site, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      const atuais = await extrairVeiculosDaPagina(page, loja.url_site);
-      console.log(`Encontrados ${atuais.length} veículos.`);
+      await page.goto(loja.url_site, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      const atuais = await coletarLojaCompleta(page, loja.url_site);
+      console.log(`TOTAL FINAL em ${loja.nome}: ${atuais.length} veículos.`);
 
       if (atuais.length === 0) {
         await page.close();
@@ -240,22 +389,24 @@ async function rodar() {
         anteriores = data || [];
       }
 
-      // Limpa coleta anterior do mesmo dia (se rodar 2x no mesmo dia)
+      // Limpa coleta anterior do mesmo dia
       await supabase
         .from('estoque_diario')
         .delete()
         .eq('loja_id', loja.id)
         .eq('data_coleta', HOJE);
 
-      // Salva o estoque de hoje
+      // Salva o estoque de hoje em lotes de 100 para não estourar limite do Supabase
       const linhasHoje = atuais.map(v => ({
         data_coleta: HOJE,
         loja_id: loja.id,
         ...v
       }));
-      await supabase.from('estoque_diario').insert(linhasHoje);
+      for (let i = 0; i < linhasHoje.length; i += 100) {
+        await supabase.from('estoque_diario').insert(linhasHoje.slice(i, i + 100));
+      }
 
-      // Se já tinha histórico anterior, calcula ENTROU / SAIU / PRECO_ALTERADO
+      // Calcula movimentações se já houver dia anterior
       if (anteriores.length > 0) {
         const mapAnt = new Map(anteriores.map(a => [a.veiculo_key, a]));
         const mapHoje = new Map(atuais.map(a => [a.veiculo_key, a]));
@@ -311,7 +462,9 @@ async function rodar() {
         }
 
         if (movs.length > 0) {
-          await supabase.from('movimentacoes').insert(movs);
+          for (let i = 0; i < movs.length; i += 100) {
+            await supabase.from('movimentacoes').insert(movs.slice(i, i + 100));
+          }
           console.log(`Registradas ${movs.length} movimentações.`);
         }
       } else {
